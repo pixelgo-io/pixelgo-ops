@@ -1,19 +1,33 @@
 #cloud-config
 #
-# Configuration applied on the VM's first boot.
+# Applied on the VM's first boot.
 #
-# SKELETON - unvalidated. For now it assumes a Debian cloud image; if another
-# provisioning path is chosen, this file goes away. See README, Open questions.
+# What is NOT here, and why, because both are easy to add back by reflex:
+#
+# No distribution and no package name. Both come from the guest profile
+# (profiles/<name>.conf), so a second guest is a file rather than an edit here.
+#
+# No http_proxy in /etc/environment. That file is read by PAM for login
+# sessions and NOT by systemd for services - measured in the guest, not
+# assumed - and pixelgo runs as a unit. The proxy goes in the unit's
+# environment; see pixelgo-io/pixelgo#38 and issue #29.
 
 hostname: {{.Name}}
 
-package_update: true
+# package_update only when there is something to install.
+#
+# For the pinned Debian image, Packages is empty: curl and libcurl are already
+# in it. With this false, first boot makes no apt request at all - which means
+# no package domain has to be in the allowlist for the guest to come up, and
+# the 28.7 MB of index the first boot otherwise fetched is not fetched.
+package_update: {{if .Packages}}true{{else}}false{{end}}
+{{if .Packages}}
 packages:
-  - git
-  - build-essential
+{{range .Packages}}  - {{.}}
+{{end}}{{end}}
 
 write_files:
-  # the virtiofs mounts, with the permissions decided on the host
+  # The virtiofs mounts, with the permissions decided on the host.
   - path: /etc/fstab
     append: true
     content: |
@@ -21,7 +35,11 @@ write_files:
       {{.Tag}}  {{.GuestPath}}  virtiofs  {{if .ReadOnly}}ro{{else}}rw{{end}},defaults  0 0
       {{end}}
 
-  # all traffic goes through the proxy on the host
+  # The proxy, for a person who logs in to debug.
+  #
+  # Kept because someone who types curl by hand should go the same way the
+  # agent's requests do. It is NOT what the agent reads - see the note at the
+  # top of this file.
   - path: /etc/environment
     append: true
     content: |
@@ -29,8 +47,35 @@ write_files:
       https_proxy={{.ProxyURL}}
       no_proxy=localhost,127.0.0.1
 
+  # The proxy, for the service. This is the one that matters.
+  #
+  # A drop-in rather than the unit itself, so the generated values stay out of
+  # a file that is otherwise fixed, and so replacing them does not mean
+  # rewriting the unit.
+  - path: /etc/systemd/system/pixelgo.service.d/10-proxy.conf
+    content: |
+      [Service]
+      Environment=http_proxy={{.ProxyURL}}
+      Environment=https_proxy={{.ProxyURL}}
+      Environment=no_proxy=localhost,127.0.0.1
+
 runcmd:
   - mkdir -p /mnt/ops /workspace
-  - mount -a
-  # TODO: install the pixelgo binary into /usr/local/bin
-  # TODO: start the agent, but only if rules/ is not empty
+
+  # mount -a fails silently when a virtiofs tag does not match what the
+  # domain XML exports, so its result is recorded rather than trusted. This
+  # has never been observed working: the first boot used plain qemu with no
+  # virtiofs at all.
+  - [ sh, -c, "mount -a > /var/log/px-mount.log 2>&1; echo rc=$? >> /var/log/px-mount.log" ]
+  - [ sh, -c, "findmnt -t virtiofs >> /var/log/px-mount.log 2>&1 || echo 'no virtiofs mounts' >> /var/log/px-mount.log" ]
+
+  # The binary comes from the read-only ops mount, copied rather than run in
+  # place: the host could replace it mid-run, and a binary that changes under a
+  # running agent is worse than a stale one.
+  - [ sh, -c, "install -m 0755 /mnt/ops/bin/pixelgo /usr/local/bin/pixelgo 2>>/var/log/px-install.log || echo 'pixelgo binary not found on /mnt/ops' >> /var/log/px-install.log" ]
+
+  # The agent starts only if there are rules for it to follow. The same
+  # condition check enforces on the host, for the same reason: an agent with no
+  # written rules has nothing to obey, and starting it anyway is the failure
+  # this project exists to avoid.
+  - [ sh, -c, "if find /mnt/ops/rules -type f -size +0 2>/dev/null | grep -q .; then systemctl enable --now pixelgo.service; else echo 'rules/ is empty - not starting the agent' >> /var/log/px-install.log; fi" ]

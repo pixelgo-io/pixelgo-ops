@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 
 	"github.com/pixelgo-io/pixelgo-ops/internal/config"
+	"github.com/pixelgo-io/pixelgo-ops/internal/guest"
 	"github.com/pixelgo-io/pixelgo-ops/internal/proxy"
 )
 
@@ -159,6 +160,83 @@ func RunChecks(opsDir string) []Result {
 			})
 		default:
 			out = append(out, Result{Name: "rules/ is not empty", OK: true})
+		}
+	}
+
+	// 3b. The guest.
+	//
+	// Between the configuration and the external tools, because that is the
+	// order in which it fails: a profile that does not load makes the image
+	// question meaningless, and a missing image makes the hypervisor question
+	// academic.
+	if dirOK {
+		if cfg, err := config.Load(opsDir); err == nil {
+			prof, err := guest.Load(cfg.Guest)
+			if err != nil {
+				out = append(out, Result{
+					Name:   "the guest profile loads",
+					Remedy: err.Error(),
+				})
+			} else {
+				out = append(out, Result{
+					Name: fmt.Sprintf("the guest profile %q loads", prof.Name),
+					OK:   true,
+				})
+
+				// Warnings are their own lines rather than a note on the one
+				// above. An unpinned image is not a broken installation and
+				// must not fail the command - but it is also not something to
+				// print quietly beside a tick.
+				for _, w := range prof.Warn() {
+					out = append(out, Result{
+						Name:    "the base image is pinned",
+						Pending: true,
+						Remedy:  w,
+					})
+				}
+
+				// And the image itself. Three outcomes, not two: absent,
+				// present and unverifiable, present and wrong. A person who
+				// has not downloaded it yet needs a different sentence from a
+				// person whose image does not match.
+				img := cfg.ImagePath()
+				switch _, statErr := os.Stat(img); {
+				case statErr != nil:
+					out = append(out, Result{
+						Name: "the base image is present",
+						Remedy: fmt.Sprintf("%s is missing - download it from %s "+
+							"and verify it against the published SHA512SUMS",
+							img, prof.ImageURL),
+						// About the machine, not the installation: the image is
+						// a downloaded artefact, not something init creates.
+						// Same category as "is tinyproxy installed".
+						External: true,
+					})
+				default:
+					if err := prof.Verify(img); err != nil {
+						if errors.Is(err, guest.ErrNoChecksum) {
+							out = append(out, Result{
+								Name:    "the base image matches the profile",
+								Pending: true,
+								Remedy: "not checked: the profile carries no " +
+									"IMAGE_SHA512, so there is nothing to check against",
+								External: true,
+							})
+						} else {
+							out = append(out, Result{
+								Name:     "the base image matches the profile",
+								Remedy:   err.Error(),
+								External: true,
+							})
+						}
+					} else {
+						out = append(out, Result{
+							Name: "the base image matches the profile", OK: true,
+							External: true,
+						})
+					}
+				}
+			}
 		}
 	}
 

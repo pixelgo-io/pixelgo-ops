@@ -17,6 +17,7 @@ import (
 	// For the set of proxy kinds. The proxy package owns which ones it can
 	// drive, so asking it is what keeps the validator and the implementation
 	// from disagreeing - which is the defect this import exists to prevent.
+	"github.com/pixelgo-io/pixelgo-ops/internal/guest"
 	"github.com/pixelgo-io/pixelgo-ops/internal/proxy"
 )
 
@@ -44,7 +45,14 @@ type Config struct {
 	MemoryMB int    // default: 4096
 	CPUs     int    // default: 2
 	DiskGB   int    // default: 40
-	Image    string // the Debian base image
+	// Guest names the profile in profiles/ that describes the guest system:
+	// where its image comes from, its checksum, its default user, what it
+	// needs installed. See internal/guest.
+	Guest string // default: debian-trixie
+
+	// Image is the local path to the downloaded base image. Empty means
+	// derived from OpsDir and Guest - see ImagePath.
+	Image string
 
 	// Where the structure lives on the host.
 	//   Linux:   /srv/pixelgo-ops
@@ -73,6 +81,10 @@ type Config struct {
 }
 
 // DefaultOpsDir is where the structure lives when nothing says otherwise.
+// DefaultGuest is the only guest profile that exists. Named here rather than
+// written as a literal in three places, which is how the proxy kind drifted.
+const DefaultGuest = "debian-trixie"
+
 func DefaultOpsDir() string {
 	if runtime.GOOS == "windows" {
 		return `C:\pixelgo-ops`
@@ -87,6 +99,7 @@ func Default() *Config {
 		MemoryMB: 4096,
 		CPUs:     2,
 		DiskGB:   40,
+		Guest:    DefaultGuest,
 		Image:    "",
 
 		OpsDir: DefaultOpsDir(),
@@ -112,6 +125,19 @@ func (c *Config) AuditDir() string { return filepath.Join(c.OpsDir, DirAudit) }
 
 // AllowlistPath is the file of permitted domains. Never mounted in the VM: the
 // agent does not need to know what is permitted, it finds out by trying.
+// ImagePath is where the base image is expected on disk.
+//
+// Derived rather than required: one guest profile means one obvious place, and
+// a setting somebody has to fill in before anything works is a setting that
+// gets filled in wrongly. IMAGE overrides it for a person who keeps images
+// elsewhere.
+func (c *Config) ImagePath() string {
+	if c.Image != "" {
+		return c.Image
+	}
+	return filepath.Join(c.OpsDir, "images", c.Guest+".qcow2")
+}
+
 func (c *Config) AllowlistPath() string { return filepath.Join(c.OpsDir, FileAllowlist) }
 
 // TrafficLogPath is the proxy's log, under AuditDir for the reason above.
@@ -146,6 +172,7 @@ func (c *Config) Save(opsDir string) error {
 	write("MEMORY_MB", strconv.Itoa(c.MemoryMB))
 	write("CPUS", strconv.Itoa(c.CPUs))
 	write("DISK_GB", strconv.Itoa(c.DiskGB))
+	write("GUEST", c.Guest)
 	write("IMAGE", c.Image)
 	b.WriteString("\n")
 	write("WORKSPACE_MODE", c.WorkspaceMode)
@@ -220,6 +247,8 @@ func (c *Config) set(key, value string) error {
 		return num(&c.CPUs)
 	case "DISK_GB":
 		return num(&c.DiskGB)
+	case "GUEST":
+		c.Guest = value
 	case "IMAGE":
 		c.Image = value
 	case "WORKSPACE_MODE":
@@ -297,6 +326,14 @@ func (c *Config) Validate() error {
 	if c.ProxyPort < 1 || c.ProxyPort > 65535 {
 		return fmt.Errorf("PROXY_PORT is %d, outside 1-65535", c.ProxyPort)
 	}
+	// The guest profile has to exist, or everything downstream of it - the
+	// image, the default user, the package list - is silently empty. Asking
+	// the guest package rather than keeping a list here is the same reasoning
+	// as the proxy kind below: the package that owns the answer gives it.
+	if _, err := guest.Load(c.Guest); err != nil {
+		return err
+	}
+
 	// Only the kinds the proxy package can actually drive.
 	//
 	// This accepted "squid" as well for a while, because squid was planned.
