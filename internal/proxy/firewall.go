@@ -190,7 +190,10 @@ func (f *Firewall) Ruleset() (string, error) {
 
 // Available reports whether these rules can be applied at all.
 func (f *Firewall) Available() error {
-	if _, err := exec.LookPath("nft"); err != nil {
+	// lookTool and not exec.LookPath: nft lives in /usr/sbin, which is not on
+	// a non-root PATH - and check is the command people run before they have
+	// root. See lookup.go.
+	if _, err := lookTool("nft"); err != nil {
 		return fmt.Errorf("%w - install it with: sudo apt install nftables   "+
 			"(or the equivalent for your system)", ErrNoNftables)
 	}
@@ -248,7 +251,7 @@ func (f *Firewall) Remove() error {
 
 // Applied reports whether our table is loaded.
 func (f *Firewall) Applied() (bool, error) {
-	if _, err := exec.LookPath("nft"); err != nil {
+	if _, err := lookTool("nft"); err != nil {
 		return false, fmt.Errorf("%w", ErrNoNftables)
 	}
 	cmd := exec.Command("nft", "list", "table", "inet", f.table())
@@ -303,7 +306,14 @@ func (f *Firewall) Verify() error {
 // nftRun runs nft, feeding stdin when there is any, and turns its complaint
 // into the error rather than hiding it behind an exit status.
 func nftRun(stdin string, args ...string) error {
-	cmd := exec.Command("nft", args...)
+	// Run what was found, not the name. Looking a tool up in one place and
+	// running it by name in another is how a check passes and the command
+	// that follows it fails.
+	bin, err := lookTool("nft")
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(bin, args...)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}

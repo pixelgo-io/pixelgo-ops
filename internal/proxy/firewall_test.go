@@ -32,16 +32,41 @@ const (
 	testNetwork = "10.99.0.0/24"
 	testHostIP  = "10.99.0.1"
 	testVMIP    = "10.99.0.2"
-	testNS      = "pxfwtest"
-	testVeth    = "pxfw0"
+	legacyNS    = "pxfwtest" // what earlier versions used; cleaned up once
+	legacyVeth  = "pxfw0"
+)
+
+// The namespace and the interface are named per process, and that is not
+// tidiness.
+//
+// They used to be fixed strings shared by every test in the file. setupVM
+// deleted the leftovers with errors ignored and recreated them immediately,
+// and deleting a namespace is asynchronous in the kernel - the veth peer is
+// released a moment later. So a run that crashed, or simply the previous test
+// in the same run, could leave a half-torn-down interface that the next
+// setupVM raced.
+//
+// The symptom was the worst available one: "the VM cannot reach the host",
+// which reads as a firewall fault and is not one. It cost a morning. Four
+// tests failed on a real machine, passed after an unrelated manual
+// experiment had cleaned up the debris, and then passed with the original
+// code too - which is how we learned the failure had nothing to do with what
+// the tests measure.
+//
+// A unique name per process removes the collision rather than timing around
+// it. os.Getpid is enough: two test binaries on one machine get different
+// names, and within one binary the tests run sequentially.
+var (
+	testNS   = fmt.Sprintf("pxfwt%d", os.Getpid())
+	testVeth = fmt.Sprintf("pxfw%d", os.Getpid())
 )
 
 func needsRoot(t *testing.T) {
 	t.Helper()
-	if _, err := exec.LookPath("nft"); err != nil {
+	if _, err := lookTool("nft"); err != nil {
 		t.Skip("nft is not installed")
 	}
-	if _, err := exec.LookPath("ip"); err != nil {
+	if _, err := lookTool("ip"); err != nil {
 		t.Skip("ip is not installed")
 	}
 	if os.Geteuid() != 0 {
@@ -90,7 +115,7 @@ func TestRulesetIsValidAndCoversBothHooks(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("the rules were checked as strings; asking nft needs root")
 	}
-	if _, err := exec.LookPath("nft"); err != nil {
+	if _, err := lookTool("nft"); err != nil {
 		t.Skip("nft is not installed")
 	}
 	if err := nftRun(rules, "-c", "-f", "-"); err != nil {
@@ -193,8 +218,14 @@ func TestFirewallBlocksEverythingButTheProxy(t *testing.T) {
 
 	// Before: the VM reaches both. Without this the test could pass on a
 	// network that never worked.
-	if !reachesFromVM(t, proxyPort) || !reachesFromVM(t, otherPort) {
-		t.Fatal("the VM cannot reach the host before any rules are applied")
+	// Both are checked, and both reasons are reported. Short-circuiting here
+	// meant a baseline failure named neither the port nor the cause.
+	okProxy, whyProxy := reachFromVM(t, proxyPort)
+	okOther, whyOther := reachFromVM(t, otherPort)
+	if !okProxy || !okOther {
+		t.Fatalf("the VM cannot reach the host before any rules are applied - "+
+			"the test cannot measure anything on this machine\n  proxy port %d: %s\n  other port %d: %s",
+			proxyPort, whyProxy, otherPort, whyOther)
 	}
 
 	if err := f.Apply(); err != nil {
@@ -359,9 +390,21 @@ func setupVM(t *testing.T) {
 		_ = exec.Command(args[0], args[1:]...).Run()
 	}
 
-	// Anything a previous crashed run left behind.
+	// Debris from a version that used fixed names. Removed once, quietly,
+	// because it cannot belong to a live run - nothing uses those names now.
+	quiet("ip", "netns", "del", legacyNS)
+	quiet("ip", "link", "del", legacyVeth)
+
+	// And our own names, which should already be free: this process created
+	// them, so if they exist the previous test's cleanup has not finished.
+	// Waited for rather than assumed, and reported rather than raced.
 	quiet("ip", "netns", "del", testNS)
 	quiet("ip", "link", "del", testVeth)
+	if err := waitGone(testNS, testVeth); err != nil {
+		t.Fatalf("the previous namespace did not go away: %v - "+
+			"a stale interface here produces a baseline failure that reads "+
+			"like a firewall fault", err)
+	}
 
 	run("ip", "netns", "add", testNS)
 	run("ip", "link", "add", testVeth, "type", "veth", "peer", "name", testVeth+"p")
@@ -375,6 +418,11 @@ func setupVM(t *testing.T) {
 	t.Cleanup(func() {
 		quiet("ip", "netns", "del", testNS)
 		quiet("ip", "link", "del", testVeth)
+		// Not ignored: the next test recreates these names, and leaving
+		// before the kernel has finished is what made this file flaky.
+		if err := waitGone(testNS, testVeth); err != nil {
+			t.Errorf("cleanup did not finish: %v", err)
+		}
 	})
 }
 
@@ -409,10 +457,42 @@ func serveOn(t *testing.T, addr string, port int) {
 // question means anything.
 func reachesFromVM(t *testing.T, port int) bool {
 	t.Helper()
-	out, _ := exec.Command("ip", "netns", "exec", testNS,
-		"curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
-		"--max-time", "3", fmt.Sprintf("http://%s:%d/", testHostIP, port)).CombinedOutput()
-	return strings.Contains(string(out), "200")
+	ok, _ := reachFromVM(t, port)
+	return ok
+}
+
+// reachFromVM is reachesFromVM with the diagnosis kept.
+//
+// The bool version threw away everything curl said, so a failure read "the VM
+// cannot reach the host" and the next step was to guess. It cost most of a
+// morning once: the test failed on a real machine and the message could not
+// distinguish a missing tool from a dropped packet from a listener that was
+// never bound.
+//
+// --noproxy is not decoration. curl honours http_proxy from the environment,
+// so on a machine where that is set - which is to say, on a machine running
+// the thing this repository builds - curl would try to reach a proxy instead
+// of connecting directly, and time out looking exactly like a firewall drop.
+func reachFromVM(t *testing.T, port int) (bool, string) {
+	t.Helper()
+	ipBin, err := lookTool("ip")
+	if err != nil {
+		return false, "ip is not available: " + err.Error()
+	}
+	url := fmt.Sprintf("http://%s:%d/", testHostIP, port)
+	cmd := exec.Command(ipBin, "netns", "exec", testNS,
+		"curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}",
+		"--noproxy", "*", "--max-time", "3", url)
+	out, err := cmd.CombinedOutput()
+	text := strings.TrimSpace(string(out))
+	if strings.Contains(text, "200") {
+		return true, text
+	}
+	why := fmt.Sprintf("curl %s -> %q", url, text)
+	if err != nil {
+		why += fmt.Sprintf(" (%v)", err)
+	}
+	return false, why
 }
 
 // udpReachesFromVM sends one datagram and waits for an echo.
@@ -457,4 +537,34 @@ func countRules(t *testing.T, f *Firewall) int {
 		}
 	}
 	return n
+}
+
+// waitGone blocks until neither the namespace nor the interface exists, for up
+// to two seconds.
+//
+// Two seconds because the teardown is milliseconds when it works, and a
+// failure here means something is holding the interface - which is worth
+// reporting rather than waiting out.
+func waitGone(ns, veth string) error {
+	ipBin, err := lookTool("ip")
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		nsOut, _ := exec.Command(ipBin, "netns", "list").CombinedOutput()
+		linkErr := exec.Command(ipBin, "link", "show", veth).Run()
+
+		nsGone := !strings.Contains(string(nsOut), ns)
+		vethGone := linkErr != nil
+
+		if nsGone && vethGone {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("after 2s: namespace %s present=%v, interface %s present=%v",
+				ns, !nsGone, veth, !vethGone)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

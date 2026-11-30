@@ -98,7 +98,7 @@ func (p *Proxy) Available() error {
 	if err := p.checkKind(); err != nil {
 		return err
 	}
-	if _, err := exec.LookPath(p.Kind); err != nil {
+	if _, err := lookTool(p.Kind); err != nil {
 		// The remedy belongs in the message: the person running this is
 		// usually installing pixelgo-ops for the first time and the useful
 		// answer is the command, not the fact.
@@ -192,7 +192,11 @@ func (p *Proxy) Start() error {
 		return err
 	}
 
-	out, err := exec.Command(p.Kind, "-c", p.ConfigPath).CombinedOutput()
+	bin, err := lookTool(p.Kind)
+	if err != nil {
+		return err
+	}
+	out, err := exec.Command(bin, "-c", p.ConfigPath).CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg == "" {
