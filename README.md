@@ -259,6 +259,26 @@ pixelgo-io/pixelgo#38, from `packaging/vm/`. The unit does not start the agent
 when `rules/` is empty - the same condition `check` enforces on the host, for
 the same reason.
 
+**Where the choice is written.** Not in the templates and not in the Go
+source: one declarative file per guest, in [*profiles/*](profiles/), holding the
+image URL, its SHA512, the default user cloud-init configures, the packages to
+install and the guest's libc. `cloud-init.yaml` templates those rather than
+naming them, so adding a guest is adding a file.
+
+The checksum is the half that does work rather than describing it. `check`
+verifies the image on disk against the profile, reports an unpinned profile
+rather than passing it silently, and warns if the URL points at a `latest`
+directory — those move on every point release, so a checksum pinned against
+one stops matching after a few weeks and looks exactly like a tampered image.
+
+**Packages: none.** Measured rather than assumed. The pinned `genericcloud`
+image already carries `curl` and `libcurl4t64` — cloud-init reported curl as
+*already the newest version*, so it was there before the request. With nothing
+to install, first boot makes no `apt` request, fetches none of the 28.7 MB of
+package index it otherwise would, and needs no package domain in the allowlist.
+That is a fact about the *pinned* image and not a general one, which is the
+other reason the checksum belongs in the profile.
+
 #### What is still open
 
 Alpine remains interesting for image size and boot time, and is now known to be
