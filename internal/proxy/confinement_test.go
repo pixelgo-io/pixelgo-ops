@@ -252,7 +252,7 @@ func TestARealRefusalIsRecognised(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root: the point is a file we can read and the proxy cannot")
 	}
-	if _, err := exec.LookPath("setpriv"); err != nil {
+	if _, err := lookTool("setpriv"); err != nil {
 		t.Skip("setpriv is not installed")
 	}
 

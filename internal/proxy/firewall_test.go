@@ -38,10 +38,10 @@ const (
 
 func needsRoot(t *testing.T) {
 	t.Helper()
-	if _, err := exec.LookPath("nft"); err != nil {
+	if _, err := lookTool("nft"); err != nil {
 		t.Skip("nft is not installed")
 	}
-	if _, err := exec.LookPath("ip"); err != nil {
+	if _, err := lookTool("ip"); err != nil {
 		t.Skip("ip is not installed")
 	}
 	if os.Geteuid() != 0 {
@@ -90,7 +90,7 @@ func TestRulesetIsValidAndCoversBothHooks(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("the rules were checked as strings; asking nft needs root")
 	}
-	if _, err := exec.LookPath("nft"); err != nil {
+	if _, err := lookTool("nft"); err != nil {
 		t.Skip("nft is not installed")
 	}
 	if err := nftRun(rules, "-c", "-f", "-"); err != nil {
