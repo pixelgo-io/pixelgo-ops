@@ -183,6 +183,35 @@ func TestCloudInitDoesNotStartTheAgentWithoutRules(t *testing.T) {
 	}
 }
 
+// An absent unit must not fail the boot.
+//
+// The regression test for an observed failure, not an imagined one:
+// `systemctl enable` on a unit that does not exist returns non-zero, and
+// cloud-init takes that as a failure of the whole scripts-user module. Every
+// boot then reports as degraded, and `cloud-init status` - which up wants as
+// its health signal - says nothing, because it always says the same thing.
+//
+// pixelgo.service does not exist yet. Until it does, this is every boot.
+func TestCloudInitToleratesAMissingUnit(t *testing.T) {
+	out := render(t, sample())
+
+	if !strings.Contains(out, "systemctl cat pixelgo.service") {
+		t.Error("the start does not check whether the unit exists first, so an " +
+			"absent unit fails the boot")
+	}
+	// And the absence has to be recorded. A guard that silently does nothing
+	// leaves somebody wondering why the agent is not running.
+	if !strings.Contains(out, "not installed yet") {
+		t.Error("an absent unit is not recorded anywhere")
+	}
+	// A unit that exists and fails must still fail: `|| true` anywhere on that
+	// line would make a broken install look like a clean boot.
+	if strings.Contains(out, "systemctl enable --now pixelgo.service || true") ||
+		strings.Contains(out, "systemctl enable --now pixelgo.service 2>/dev/null || echo") {
+		t.Error("a failing start is swallowed, so a broken install reports a clean boot")
+	}
+}
+
 // Valid YAML, according to something that is not us.
 //
 // cloud-init is stricter than a YAML parser, so passing this does not mean

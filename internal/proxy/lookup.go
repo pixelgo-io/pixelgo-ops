@@ -33,14 +33,30 @@ import (
 // In the order a PATH would have them: local before distribution. On a
 // usrmerge system /sbin is a symlink to /usr/sbin and the second lookup is
 // harmless; on one without it, it is the only one that finds anything.
-var sbinDirs = []string{"/usr/local/sbin", "/usr/sbin", "/sbin"}
+var sbinDirs = []string{
+	"/usr/local/sbin", "/usr/sbin", "/sbin",
 
-// lookTool returns the full path to an executable, searching PATH and then the
+	// And where helper daemons live, which is a different kind of "not on
+	// PATH": virtiofsd is installed as /usr/libexec/virtiofsd on Debian and
+	// under /usr/lib/qemu elsewhere, and it is on nobody's PATH, root
+	// included. A tool that is never typed by a person still has to be found
+	// by one that is.
+	"/usr/libexec", "/usr/lib/qemu", "/usr/lib/virtiofsd",
+}
+
+// LookTool returns the full path to an executable, searching PATH and then the
 // sbin directories.
+//
+// Exported because internal/ops needs it for virtiofsd, which Debian installs
+// as /usr/libexec/virtiofsd - not on anyone's PATH, root included.
 //
 // The full path rather than the name, so callers can exec what was found.
 // Looking the tool up in one place and running it by name in another is how
 // you get a check that passes and a command that fails.
+func LookTool(name string) (string, error) {
+	return lookTool(name)
+}
+
 func lookTool(name string) (string, error) {
 	if path, err := exec.LookPath(name); err == nil {
 		return path, nil

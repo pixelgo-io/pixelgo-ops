@@ -19,6 +19,7 @@ import (
 	"github.com/pixelgo-io/pixelgo-ops/internal/config"
 	"github.com/pixelgo-io/pixelgo-ops/internal/guest"
 	"github.com/pixelgo-io/pixelgo-ops/internal/proxy"
+	"github.com/pixelgo-io/pixelgo-ops/internal/share"
 )
 
 // Result is one line of the report.
@@ -240,6 +241,38 @@ func RunChecks(opsDir string) []Result {
 		}
 	}
 
+	// 3c. The read-only view.
+	//
+	// Absent is normal before "up": nothing has mounted it yet. Present and
+	// writable is not normal, and it is the dangerous state - a VM whose
+	// shares were never made read-only looks identical from the inside, and
+	// every guarantee the design describes is then the guest's own promise.
+	if dirOK {
+		ro := share.NewReadOnly(opsDir)
+		switch err := ro.Verify(); {
+		case err == nil:
+			out = append(out, Result{
+				Name: "the read-only view refuses writes", OK: true,
+			})
+		case errors.Is(err, share.ErrNotMounted):
+			out = append(out, Result{
+				Name:    "the read-only view is mounted",
+				Pending: true,
+				Remedy: fmt.Sprintf("not mounted yet - up creates %s, and until "+
+					"it does, a guest would get a share it can remount writable",
+					ro.View),
+			})
+		default:
+			// Including ErrWritable. Reported as a failure, because this is
+			// the one case where everything looks configured and nothing is
+			// enforced.
+			out = append(out, Result{
+				Name:   "the read-only view refuses writes",
+				Remedy: err.Error(),
+			})
+		}
+	}
+
 	// 4. The external tools.
 	//
 	// Not called, because they are not written: hypervisor.Detect and
@@ -299,6 +332,27 @@ func RunChecks(opsDir string) []Result {
 						External: true,
 					})
 				}
+			}
+
+			// virtiofsd, which is what serves the shares at all. Without it
+			// the ops directory is not in the guest, the binary is not
+			// installed and the agent has nothing to read - so it is not a
+			// lesser dependency than the proxy. Not on PATH either: Debian
+			// installs it as /usr/libexec/virtiofsd.
+			if path, err := proxy.LookTool("virtiofsd"); err != nil {
+				out = append(out, Result{
+					Name: "virtiofsd is installed",
+					Remedy: "virtiofsd is not installed - install it with: " +
+						"sudo apt install virtiofsd   (or the equivalent for your " +
+						"system). Without it the guest gets no shares at all.",
+					External: true,
+				})
+			} else {
+				out = append(out, Result{
+					Name:     fmt.Sprintf("virtiofsd is installed (%s)", path),
+					OK:       true,
+					External: true,
+				})
 			}
 
 			// The firewall is what makes the proxy mandatory rather than
