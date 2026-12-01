@@ -78,4 +78,17 @@ runcmd:
   # condition check enforces on the host, for the same reason: an agent with no
   # written rules has nothing to obey, and starting it anyway is the failure
   # this project exists to avoid.
-  - [ sh, -c, "if find /mnt/ops/rules -type f -size +0 2>/dev/null | grep -q .; then systemctl enable --now pixelgo.service; else echo 'rules/ is empty - not starting the agent' >> /var/log/px-install.log; fi" ]
+  #
+  # Three cases, not two, and the third is why this is longer than it looks.
+  #
+  # A missing pixelgo.service is NORMAL until pixelgo-io/pixelgo#38 ships the
+  # unit, and `systemctl enable` on an absent unit returns non-zero - which
+  # cloud-init takes as a failure of the whole scripts-user module, so
+  # `cloud-init status` reports every boot as degraded. up wants that status as
+  # its health signal, and a signal that is always red says nothing. Observed
+  # on the first boot with this template, not predicted.
+  #
+  # So an absent unit is recorded and not an error, while a unit that exists
+  # and fails to start still fails the boot - which is correct, because by then
+  # it means the install is broken.
+  - [ sh, -c, "if ! find /mnt/ops/rules -type f -size +0 2>/dev/null | grep -q .; then echo 'rules/ is empty - not starting the agent' >> /var/log/px-install.log; elif ! systemctl cat pixelgo.service >/dev/null 2>&1; then echo 'pixelgo.service is not installed yet - nothing to start' >> /var/log/px-install.log; else systemctl enable --now pixelgo.service; fi" ]
